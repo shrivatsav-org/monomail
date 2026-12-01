@@ -783,29 +783,7 @@ class ImapProvider(
         return null
     }
 
-    private fun buildSmtpProps(from: String): Properties {
-        val props = Properties()
-        val eff = config.effectiveSmtp()
-        val protocol = if (eff.useSsl) "smtps" else "smtp"
-        android.util.Log.i("ImapProvider", "SMTP props: protocol=$protocol host=${eff.host} port=${eff.port} ssl=${eff.useSsl} startTls=${eff.startTls}")
-        props["mail.transport.protocol"] = protocol
-        props["mail.$protocol.host"] = eff.host
-        props["mail.$protocol.auth"] = "true"
-        if (eff.startTls) props["mail.$protocol.starttls.enable"] = "true"
-        props["mail.$protocol.connectiontimeout"] = "15000"
-        props["mail.$protocol.timeout"] = "15000"
-        props["mail.$protocol.writetimeout"] = "15000"
-        // All keys must be prefixed with the ACTIVE protocol. The old
-        // hardcoded `mail.smtp.*` keys were silent no-ops under `smtps`
-        // (Gmail/Yahoo/Zoho 465 presets), leaving HELO hostname and quitwait
-        // at JavaMail defaults and — critically — server-identity checks off.
-        props["mail.$protocol.localhost"] = config.heloDomain(from)
-        props["mail.$protocol.quitwait"] = "false"
-        props["mail.$protocol.ssl.protocols"] = "TLSv1.2 TLSv1.3"
-        if (eff.useSsl || eff.startTls) props["mail.$protocol.ssl.checkserveridentity"] = "true"
-        if (eff.startTls) props["mail.$protocol.starttls.required"] = "true"
-        return props
-    }
+    private fun buildSmtpProps(from: String): Properties = buildSmtpProperties(config, from)
 
     private fun resolveSearchFolders(hints: List<String>): List<String> {
         val allFolders = folderNamesCache.values.toList()
