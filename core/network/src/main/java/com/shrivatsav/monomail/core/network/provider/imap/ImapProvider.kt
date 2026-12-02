@@ -139,7 +139,7 @@ class ImapProvider(
                 if (fromIndex >= allNew.size) return@withStore ProviderThreadListResult(emptyList(), null)
 
                 val toIndex = minOf(fromIndex + maxResults, allNew.size)
-                val batch = allNew.slice(fromIndex until toIndex)
+                val batch = newestImapPage(allNew.asList(), fromIndex, maxResults) { it.messageNumber }
 
                 val profile = jakarta.mail.FetchProfile().apply {
                     add(jakarta.mail.FetchProfile.Item.ENVELOPE)
