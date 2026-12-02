@@ -45,11 +45,12 @@ class BodyBackfillService : Service() {
             return START_NOT_STICKY
         }
 
+        val notifyOnCompletion = intent.getBooleanExtra("notifyOnCompletion", false)
         startForeground(BODY_BACKFILL_NOTIFICATION_ID, buildBodyBackfillNotification(this, 0, 0))
 
         backfillJob = scope.launch {
             try {
-                emailRepository.startBodyBackfill(accountId)
+                emailRepository.startBodyBackfill(accountId, notifyOnCompletion = notifyOnCompletion)
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -80,9 +81,10 @@ class BodyBackfillService : Service() {
 
 
     companion object {
-        fun start(context: Context, accountId: String) {
+        fun start(context: Context, accountId: String, notifyOnCompletion: Boolean = false) {
             val intent = Intent(context, BodyBackfillService::class.java).apply {
                 putExtra("accountId", accountId)
+                putExtra("notifyOnCompletion", notifyOnCompletion)
             }
             context.startForegroundService(intent)
         }

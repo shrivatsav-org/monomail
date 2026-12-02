@@ -617,7 +617,7 @@ class EmailRepository(
         }
     }
 
-    suspend fun startBodyBackfill(accountId: String, maxEmails: Int = 500) {
+    suspend fun startBodyBackfill(accountId: String, maxEmails: Int = 500, notifyOnCompletion: Boolean = false) {
         // Single-flight: concurrent sweeps each compute their own "missing"
         // total and fight over the same notification, making the banner flip
         // between ranges (e.g. 70 vs 447).
@@ -633,7 +633,7 @@ class EmailRepository(
         }
         try {
             activeBackfillJob = kotlin.coroutines.coroutineContext[Job]
-            runBodyBackfillSweep(accountId, maxEmails)
+            runBodyBackfillSweep(accountId, maxEmails, notifyOnCompletion)
         } finally {
             activeBackfillJob = null
             backfillMutex.unlock()
@@ -657,7 +657,7 @@ class EmailRepository(
         return false
     }
 
-    private suspend fun runBodyBackfillSweep(accountId: String, maxEmails: Int) {
+    private suspend fun runBodyBackfillSweep(accountId: String, maxEmails: Int, notifyOnCompletion: Boolean) {
         val notifier = BodyBackfillNotificationHelper(context)
         var sweepCancelled = false
         var total = 0
@@ -823,7 +823,7 @@ class EmailRepository(
             lastBackfillFinished = System.currentTimeMillis()
             // Completion toast: only for a sweep that actually finished (not
             // cancelled) without errors and had work to do. Auto-dismisses.
-            if (!sweepCancelled && _bodyBackfillError.value == null && total > 0) {
+            if (shouldNotifyBodyBackfillCompletion(notifyOnCompletion, !sweepCancelled, _bodyBackfillError.value == null, total)) {
                 try { notifier.showDone() } catch (_: Exception) {}
             }
         }
@@ -873,10 +873,10 @@ class EmailRepository(
             return
         }
         try {
-            com.shrivatsav.monomail.core.data.worker.BodyBackfillService.start(context, accountId)
+            com.shrivatsav.monomail.core.data.worker.BodyBackfillService.start(context, accountId, notifyOnCompletion = true)
         } catch (e: Exception) {
             android.util.Log.w("EmailRepo", "Body backfill FGS start denied, running inline", e)
-            startBodyBackfill(accountId)
+            startBodyBackfill(accountId, notifyOnCompletion = true)
         }
     }
 
