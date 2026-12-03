@@ -3,11 +3,14 @@ package com.shrivatsav.monomail.core.data.worker
 import android.content.Context
 import android.util.Log
 import androidx.hilt.work.HiltWorker
+import androidx.work.Constraints
 import androidx.work.CoroutineWorker
 import androidx.work.ExistingWorkPolicy
+import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
+import androidx.work.await
 import com.shrivatsav.monomail.core.data.auth.AccountManager
 import com.shrivatsav.monomail.core.data.repository.EmailRepository
 import com.shrivatsav.monomail.model.InboxTab
@@ -56,12 +59,11 @@ class EmailSyncWorker @AssistedInject constructor(
                 async(Dispatchers.IO) { syncAccount(account) }
             }.awaitAll()
         }
+        if (results.any { it.first }) return Result.retry()
         if (inputData.getBoolean(KEY_CONTINUE_ADAPTIVE_SYNC, false)) {
             scheduleNextAdaptiveSync(applicationContext, accountManager)
         }
-        val overallHasFailure = results.any { it.first }
-        val overallHasAuthFailure = results.any { it.second }
-        return if (overallHasFailure && !overallHasAuthFailure) Result.retry() else Result.success()
+        return Result.success()
     }
 
     private suspend fun syncAccount(account: com.shrivatsav.monomail.core.data.auth.UserProfile): Pair<Boolean, Boolean> {
@@ -81,16 +83,13 @@ class EmailSyncWorker @AssistedInject constructor(
             return handleSyncFailure(accountId, refreshResult.exceptionOrNull())
         }
 
-        // Trigger body backfill for any emails that synced without body content
-        emailRepository.triggerBodyBackfill(accountId)
-
         val newestThread = emailRepository.getLatestInboxThread(accountId) ?: run {
             Log.w("EmailSyncWorker", "getLatestInboxThread returned null for $accountId")
+            emailRepository.triggerBodyBackfill(accountId)
             return Pair(false, false)
         }
 
         val newTimestamp = newestThread.date
-        Log.i("EmailSyncWorker", "Latest thread for $accountId: subject='${newestThread.subject}', date=$newTimestamp")
         
         // Check if the latest message is a draft or was sent by this account to avoid false notifications
         val latestEmail = emailRepository.getEmailEntityById(newestThread.latestMessageId, accountId)
@@ -120,6 +119,7 @@ class EmailSyncWorker @AssistedInject constructor(
         } else {
             Log.i("EmailSyncWorker", "No new emails detected (timestamp matched lastKnownTimestamp).")
         }
+        emailRepository.triggerBodyBackfill(accountId)
         return Pair(false, false)
     }
 
@@ -142,13 +142,14 @@ class EmailSyncWorker @AssistedInject constructor(
         val delayMinutes = if (isRecentlyActive) ADAPTIVE_INTERVAL_MINUTES else FALLBACK_INTERVAL_MINUTES
         val workRequest = OneTimeWorkRequestBuilder<EmailSyncWorker>()
             .setInitialDelay(delayMinutes, TimeUnit.MINUTES)
+            .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
             .setInputData(
                 androidx.work.workDataOf(KEY_CONTINUE_ADAPTIVE_SYNC to true)
             )
             .build()
         WorkManager.getInstance(context).enqueueUniqueWork(
-            ADAPTIVE_SYNC_WORK_NAME, ExistingWorkPolicy.REPLACE, workRequest
-        )
+            ADAPTIVE_SYNC_WORK_NAME, ExistingWorkPolicy.APPEND_OR_REPLACE, workRequest
+        ).await()
     }
 
     private suspend fun showNotification(
