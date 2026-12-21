@@ -238,9 +238,7 @@ class ImapConnectionPool(
         for (f in folders) {
             matchFolder(f.fullName.lowercase())?.let { cache[it] = f.fullName }
         }
-        if (!cache.containsKey(EmailFolder.INBOX)) {
-            cache[EmailFolder.INBOX] = "INBOX"
-        }
+        cache[EmailFolder.INBOX] = "INBOX"
         cache
     }
 

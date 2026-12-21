@@ -398,7 +398,7 @@ class EmailRepository(
             //DATE (arrival), a future cutoff permanently starves new arrivals
             // ("inbox doesn't sync"). Clamping keeps the fallback window at
             // [now - 24h, now + server time], which always includes new mail.
-            val sinceDate = when (tab) {
+            val sinceDate = if (usesImapInboxSequence(provider.providerName, tab, query)) null else when (tab) {
                 InboxTab.SENT -> emailDao.getLatestSentEmailDate(resolvedAccountId)
                 InboxTab.ARCHIVED -> emailDao.getLatestArchivedEmailDate(resolvedAccountId)
                 InboxTab.TRASH -> emailDao.getLatestTrashEmailDate(resolvedAccountId)
