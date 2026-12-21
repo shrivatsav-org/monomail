@@ -617,7 +617,7 @@ class EmailRepository(
         }
     }
 
-    suspend fun startBodyBackfill(accountId: String, maxEmails: Int = 500) {
+    suspend fun startBodyBackfill(accountId: String, maxEmails: Int = 500, notifyOnCompletion: Boolean = false) {
         // Single-flight: concurrent sweeps each compute their own "missing"
         // total and fight over the same notification, making the banner flip
         // between ranges (e.g. 70 vs 447).
@@ -633,7 +633,7 @@ class EmailRepository(
         }
         try {
             activeBackfillJob = kotlin.coroutines.coroutineContext[Job]
-            runBodyBackfillSweep(accountId, maxEmails)
+            runBodyBackfillSweep(accountId, maxEmails, notifyOnCompletion)
         } finally {
             activeBackfillJob = null
             backfillMutex.unlock()
@@ -657,7 +657,7 @@ class EmailRepository(
         return false
     }
 
-    private suspend fun runBodyBackfillSweep(accountId: String, maxEmails: Int) {
+    private suspend fun runBodyBackfillSweep(accountId: String, maxEmails: Int, notifyOnCompletion: Boolean) {
         val notifier = BodyBackfillNotificationHelper(context)
         var sweepCancelled = false
         var total = 0
@@ -678,135 +678,11 @@ class EmailRepository(
                 return
             }
 
-            // Group by threadId, only fetch each thread once
-            val seenThreads = mutableSetOf<String>()
-            val threadGrouped = missing.filter { seenThreads.add(it.threadId) }
-
             total = missing.size
-            var completed = 0
             _bodyBackfillError.value = null
             _bodyBackfillProgress.value = BodyBackfillState(total, 0, accountId)
             notifier.showProgress(_bodyBackfillProgress.value!!)
-
-            // Process threads folder by folder (Inbox -> Sent -> Archived ->
-            // Spam -> Trash -> Drafts, matching deep-sync order), newest first
-            // within each folder. Starred messages live in Inbox, so they sort
-            // under it; threads with no known folder go last.
-            val sortedThreadIds = threadGrouped.sortedWith(
-                compareBy<EmailBodySlimProjection>({ folderRank(it.labels) })
-                    .thenByDescending { it.date }
-            )
-            // Download several threads at once — the IMAP connection pool
-            // serves up to 5 concurrent connections (Gmail allows 15 per
-            val slots = Semaphore(IMAP_BACKFILL_CONCURRENCY)
-            val progressMutex = Mutex()
-            // Once a connection-level error (Gmail `* BYE`, socket death)
-            // occurs, stop launching new work: every retry opens a fresh
-            // connection and feeds the reconnect storm that made the server
-            // kick us in the first place.
-            val connectionAborted = java.util.concurrent.atomic.AtomicBoolean(false)
-            coroutineScope {
-                for (threadMeta in sortedThreadIds) {
-                    launch {
-                        slots.withPermit {
-                            if (connectionAborted.get()) return@withPermit
-                            val threadId = threadMeta.threadId
-                            val threadEmails = missing.filter { it.threadId == threadId }
-                            // Search likely folders first; IMAP completes the search across
-                            // known folders so stale labels cannot hide moved messages.
-                            val folderHints = threadEmails.flatMap { it.labels }.distinct()
-                            try {
-                                val threadResponse = provider.getThread(threadId, folderHints)
-                                val emailById = threadResponse.messages.associateBy { it.id }
-
-                                // Update each missing email in this thread
-                                for (emailMeta in threadEmails) {
-                                    val providerMsg = emailById[emailMeta.id]
-                                    if (providerMsg?.body?.isNotBlank() == true) {
-                                        emailContentWriteMutex.withLock {
-                                            val current = emailDao.getEmailById(emailMeta.id, accountId)
-                                            val snippet = providerMsg.snippet.takeIf { it.isNotBlank() }
-                                                ?: current?.snippet
-                                                ?: emailMeta.snippet
-                                            emailDao.updateEmailBody(
-                                                emailMeta.id,
-                                                accountId,
-                                                providerMsg.body,
-                                                providerMsg.bodyIsHtml,
-                                                snippet
-                                            )
-                                        }
-                                    }
-                                }
-                            } catch (e: kotlinx.coroutines.CancellationException) {
-                                // User cancelled the sweep (banner modal) — stop
-                                // immediately without recording a download error.
-                                throw e
-                            }
-                            catch (e: java.net.UnknownHostException) {
-                                Log.w("EmailRepo", "Body backfill network error for thread $threadId: ${e.message}")
-                                if (_bodyBackfillError.value == null) {
-                                    _bodyBackfillError.value = "No internet connection. Email content will download when you're back online."
-                                }
-                            } catch (e: java.net.ConnectException) {
-                                Log.w("EmailRepo", "Body backfill connection error for thread $threadId: ${e.message}")
-                                if (_bodyBackfillError.value == null) {
-                                    _bodyBackfillError.value = "Could not connect to server. Check your internet connection."
-                                }
-                            } catch (e: jakarta.mail.MessagingException) {
-                                Log.w("EmailRepo", "Body backfill mail error for thread $threadId: ${e.message}")
-                                if (isConnectionLevelImapError(e)) {
-                                    // Gmail kicked us (`* BYE`) or the socket died
-                                    // mid-download. Abort the whole sweep — the
-                                    // remaining threads retry on the next sweep
-                                    // after the 5-min cooldown, when the server
-                                    // has had time to recover.
-                                    connectionAborted.set(true)
-                                    if (_bodyBackfillError.value == null) {
-                                        _bodyBackfillError.value = "Connection to mail server was lost. Email content will download on the next sync."
-                                    }
-                                    return@withPermit
-                                }
-                                if (_bodyBackfillError.value == null) {
-                                    _bodyBackfillError.value = "Mail server error. Email content download will retry later."
-                                }
-                            } catch (e: Exception) {
-                                Log.w("EmailRepo", "Body backfill failed for thread $threadId: ${e.message}")
-                                if (isConnectionLevelImapError(e)) {
-                                    connectionAborted.set(true)
-                                    if (_bodyBackfillError.value == null) {
-                                        _bodyBackfillError.value = "Connection to mail server was lost. Email content will download on the next sync."
-                                    }
-                                    return@withPermit
-                                }
-                                // Continue with next thread
-                            }
-                            // Progress advances per thread regardless of outcome, so a slow or
-                            // failing thread never freezes the banner at 0%.
-                            // Labels are EmailFolder enum names; pick the rank-first one so
-                            // the notification shows the folder this thread is downloaded
-                            // under (a thread can carry several, e.g. INBOX + ARCHIVE after
-                            // the All Mail union).
-                            val currentFolder = threadEmails
-                                .flatMap { it.labels }
-                                .minByOrNull { folderRank(listOf(it)) }
-                                ?.let { label -> EmailFolder.entries.firstOrNull { it.name == label }?.displayName }
-                            // Skip the progress post once the sweep has been
-                            // cancelled: getThread() is a blocking IMAP read that
-                            // cooperative cancellation cannot interrupt, so a
-                            // thread returning right after cancel must not
-                            // resurrect the banner/notification.
-                            if (kotlin.coroutines.coroutineContext[Job]?.isActive != false) {
-                                progressMutex.withLock {
-                                    completed += threadEmails.size
-                                    _bodyBackfillProgress.value = BodyBackfillState(total, completed, accountId, currentFolder)
-                                    notifier.showProgress(_bodyBackfillProgress.value!!)
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            downloadBackfillThreads(accountId, provider, missing, notifier)
         } catch (e: kotlinx.coroutines.CancellationException) {
             // User cancelled the sweep — no error banner for an intentional stop.
             sweepCancelled = true
@@ -821,12 +697,100 @@ class EmailRepository(
             try { notifier.dismiss() } catch (_: Exception) {}
             _bodyBackfillProgress.value = null
             lastBackfillFinished = System.currentTimeMillis()
-            // Completion toast: only for a sweep that actually finished (not
-            // cancelled) without errors and had work to do. Auto-dismisses.
-            if (!sweepCancelled && _bodyBackfillError.value == null && total > 0) {
+            if (shouldNotifyBodyBackfillCompletion(notifyOnCompletion, !sweepCancelled, _bodyBackfillError.value == null, total)) {
                 try { notifier.showDone() } catch (_: Exception) {}
             }
         }
+    }
+
+    private suspend fun downloadBackfillThreads(
+        accountId: String,
+        provider: EmailProvider,
+        missing: List<EmailBodySlimProjection>,
+        notifier: BodyBackfillNotificationHelper
+    ) {
+        val threads = missing.groupBy { it.threadId }.values.sortedWith(
+            compareBy<List<EmailBodySlimProjection>> { folderRank(it.first().labels) }
+                .thenByDescending { it.first().date }
+        )
+        val slots = Semaphore(IMAP_BACKFILL_CONCURRENCY)
+        val progressMutex = Mutex()
+        val connectionAborted = java.util.concurrent.atomic.AtomicBoolean(false)
+        var completed = 0
+
+        coroutineScope {
+            for (emails in threads) {
+                launch {
+                    slots.withPermit {
+                        if (connectionAborted.get() ||
+                            !downloadBackfillThread(accountId, provider, emails, connectionAborted) ||
+                            kotlin.coroutines.coroutineContext[Job]?.isActive == false
+                        ) return@withPermit
+                        val folder = backfillFolderName(emails)
+                        progressMutex.withLock {
+                            completed += emails.size
+                            val state = BodyBackfillState(missing.size, completed, accountId, folder)
+                            _bodyBackfillProgress.value = state
+                            notifier.showProgress(state)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun backfillFolderName(emails: List<EmailBodySlimProjection>): String? =
+        emails.flatMap { it.labels }
+            .minByOrNull { folderRank(listOf(it)) }
+            ?.let { label -> EmailFolder.entries.firstOrNull { it.name == label }?.displayName }
+
+    private suspend fun downloadBackfillThread(
+        accountId: String,
+        provider: EmailProvider,
+        emails: List<EmailBodySlimProjection>,
+        connectionAborted: java.util.concurrent.atomic.AtomicBoolean
+    ): Boolean {
+        val threadId = emails.first().threadId
+        try {
+            val folderHints = emails.flatMap { it.labels }.distinct()
+            val messages = provider.getThread(threadId, folderHints).messages.associateBy { it.id }
+            for (email in emails) {
+                val message = messages[email.id] ?: continue
+                if (message.body.isBlank()) continue
+                emailContentWriteMutex.withLock {
+                    val current = emailDao.getEmailById(email.id, accountId)
+                    val snippet = message.snippet.takeIf { it.isNotBlank() } ?: current?.snippet ?: email.snippet
+                    emailDao.updateEmailBody(email.id, accountId, message.body, message.bodyIsHtml, snippet)
+                }
+            }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w("EmailRepo", "Body backfill failed for thread $threadId", e)
+            return handleBackfillThreadError(e, connectionAborted)
+        }
+        return true
+    }
+
+    private fun handleBackfillThreadError(
+        error: Exception,
+        connectionAborted: java.util.concurrent.atomic.AtomicBoolean
+    ): Boolean {
+        val message = when {
+            error is java.net.UnknownHostException ->
+                "No internet connection. Email content will download when you're back online."
+            error is java.net.ConnectException ->
+                "Could not connect to server. Check your internet connection."
+            isConnectionLevelImapError(error) -> {
+                connectionAborted.set(true)
+                "Connection to mail server was lost. Email content will download on the next sync."
+            }
+            error is jakarta.mail.MessagingException ->
+                "Mail server error. Email content download will retry later."
+            else -> "Email content download will retry later."
+        }
+        _bodyBackfillError.compareAndSet(null, message)
+        return !connectionAborted.get()
     }
 
     /** User-initiated stop from the banner modal: cancels the running sweep
@@ -873,10 +837,10 @@ class EmailRepository(
             return
         }
         try {
-            com.shrivatsav.monomail.core.data.worker.BodyBackfillService.start(context, accountId)
+            com.shrivatsav.monomail.core.data.worker.BodyBackfillService.start(context, accountId, notifyOnCompletion = true)
         } catch (e: Exception) {
             android.util.Log.w("EmailRepo", "Body backfill FGS start denied, running inline", e)
-            startBodyBackfill(accountId)
+            startBodyBackfill(accountId, notifyOnCompletion = true)
         }
     }
 
