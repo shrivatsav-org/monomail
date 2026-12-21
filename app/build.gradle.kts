@@ -97,8 +97,8 @@ android {
         applicationId = "com.shrivatsav.monomail"
         minSdk = 26
         targetSdk = 37
-        versionCode = 94
-        versionName = "1.8.14"
+        versionCode = 95
+        versionName = "1.8.15"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
